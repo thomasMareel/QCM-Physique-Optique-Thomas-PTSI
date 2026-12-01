@@ -215,17 +215,33 @@ function buildText(){
 }
 
 // ---------- Orientation sur le mur ----------
-const camPos = new THREE.Vector3(), UP = new THREE.Vector3(0,1,0);
-function wallBasis(arr, flip){
+const camPos = new THREE.Vector3(), camFwd = new THREE.Vector3(), UP = new THREE.Vector3(0,1,0);
+// Repère d'un objet posé au point pos, face à la direction n (horizontale), toujours droit
+function basisFrom(pos, n){
+  n = n.clone(); n.y = 0;
+  if(n.lengthSq() < 1e-6) n.set(0,0,1);
+  n.normalize();
+  const right = new THREE.Vector3().crossVectors(UP,n).normalize();
+  return new THREE.Matrix4().makeBasis(right, UP, n).setPosition(pos);
+}
+// Analyse d'un point détecté : mur (normale horizontale), sol, ou point du mur sans normale fiable
+function classify(arr){
   const m = new THREE.Matrix4().fromArray(arr);
   const pos = new THREE.Vector3().setFromMatrixPosition(m);
   const n = new THREE.Vector3().setFromMatrixColumn(m,1).normalize();
-  if(flip === undefined) flip = n.dot(camPos.clone().sub(pos)) < 0;
-  if(flip) n.negate();
-  const wall = Math.abs(n.y) < .5;
-  const right = new THREE.Vector3().crossVectors(UP,n).normalize();
-  const up = new THREE.Vector3().crossVectors(n,right);
-  return {mat: new THREE.Matrix4().makeBasis(right,up,n).setPosition(pos), wall, flip};
+  const toCam = camPos.clone().sub(pos);
+  if(Math.abs(n.y) < .6){                       // vraie surface verticale
+    if(n.dot(toCam) < 0) n.negate();
+    return {mat: basisFrom(pos, n), ok:true, kind:'mur'};
+  }
+  if(camPos.y - pos.y < .75)                    // point à hauteur de mur : on le tourne vers soi
+    return {mat: basisFrom(pos, toCam), ok:true, kind:'point'};
+  return {mat: basisFrom(pos, toCam), ok:false, kind:'sol'};
+}
+// Pose de secours : 1,2 m devant le téléphone, face à soi
+function freeBasis(){
+  const pos = camPos.clone().addScaledVector(camFwd, 1.2);
+  return {mat: basisFrom(pos, camFwd.clone().negate()), ok:true, kind:'libre'};
 }
 
 // ---------- Session AR ----------
@@ -247,7 +263,7 @@ $('go').onclick = async () => {
     renderer.xr.setReferenceSpaceType('local');
     await renderer.xr.setSession(session);
     const viewer = await session.requestReferenceSpace('viewer');
-    hitSource = await session.requestHitTestSource({space:viewer, entityTypes:['plane']})
+    hitSource = await session.requestHitTestSource({space:viewer, entityTypes:['plane','point']})
       .catch(() => session.requestHitTestSource({space:viewer}));
     session.addEventListener('select', place);
     session.addEventListener('end', () => { hitSource = null; $('hud').hidden = true; $('start').hidden = false; renderer.domElement.style.display = 'none'; });
@@ -257,11 +273,15 @@ $('go').onclick = async () => {
 };
 
 function place(){
-  if(!lastHit || !lastBasis || !lastBasis.wall) return;
+  if(!lastBasis || !lastBasis.ok) return;
   const obj = mode === 'frame' ? buildFrame() : buildText();
-  obj.matrixAutoUpdate = false; obj.matrix.copy(lastBasis.mat); obj.userData.flip = lastBasis.flip;
+  obj.matrixAutoUpdate = false; obj.matrix.copy(lastBasis.mat);
   scene.add(obj); placed.push(obj);
-  if(lastHit.createAnchor) lastHit.createAnchor().then(a => { obj.userData.anchor = a; }).catch(() => {});
+  if(lastHit && lastPoseArr && lastHit.createAnchor){
+    const anchorMat0 = new THREE.Matrix4().fromArray(lastPoseArr);
+    const rel = anchorMat0.clone().invert().multiply(obj.matrix);   // position de l'objet par rapport à l'ancre
+    lastHit.createAnchor().then(a => { obj.userData.anchor = a; obj.userData.rel = rel; }).catch(() => {});
+  }
 }
 
 $('bar').addEventListener('beforexrselect', e => e.preventDefault());
@@ -277,26 +297,36 @@ $('hs').oninput = () => { const src = mode === 'frame' ? $('fw') : $('th'); src.
 $('undo').onclick = () => { const o = placed.pop(); if(!o) return; o.userData.anchor?.delete?.(); scene.remove(o); };
 $('quit').onclick = () => renderer.xr.getSession()?.end();
 
+let lastPoseArr = null, sinceHit = 0, lastT = 0;
 renderer.setAnimationLoop((t, frame) => {
+  const dt = lastT ? (t - lastT)/1000 : 0; lastT = t;
   if(frame){
     const ref = renderer.xr.getReferenceSpace();
-    camPos.setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-    lastHit = null; lastBasis = null;
+    const cm = renderer.xr.getCamera().matrixWorld;
+    camPos.setFromMatrixPosition(cm);
+    camFwd.setFromMatrixColumn(cm,2).negate(); camFwd.y = 0;
+    if(camFwd.lengthSq() < 1e-6) camFwd.set(0,0,-1); camFwd.normalize();
+    lastHit = null; lastBasis = null; lastPoseArr = null;
     const hits = hitSource ? frame.getHitTestResults(hitSource) : [];
-    if(hits.length){
-      const p = hits[0].getPose(ref);
-      if(p){
-        lastHit = hits[0]; lastBasis = wallBasis(p.transform.matrix);
-        reticle.matrix.fromArray(p.transform.matrix); reticle.visible = true;
-        reticle.material.color.set(lastBasis.wall ? 0xffffff : 0xffa040);
-        if(ghost){ ghost.matrix.copy(lastBasis.mat); ghost.visible = lastBasis.wall; }
-        hint(lastBasis.wall ? "Touche l'écran pour poser" : "Surface horizontale : vise un mur");
-      }
-    } else { reticle.visible = false; if(ghost) ghost.visible = false; hint('Balaye lentement le mur…'); }
+    const p = hits.length ? hits[0].getPose(ref) : null;
+    if(p){
+      sinceHit = 0;
+      lastHit = hits[0]; lastPoseArr = p.transform.matrix; lastBasis = classify(lastPoseArr);
+      hint(lastBasis.ok ? "Touche l'écran pour poser" : "C'est le sol : vise plutôt le mur");
+    } else {
+      sinceHit += dt;
+      if(sinceHit > 3){ lastBasis = freeBasis(); hint("Mur non détecté : touche pour poser à 1,2 m"); }
+      else hint('Balaye lentement le mur…');
+    }
+    if(lastBasis){
+      reticle.matrix.copy(lastBasis.mat).multiply(new THREE.Matrix4().makeRotationX(Math.PI/2));
+      reticle.visible = true; reticle.material.color.set(lastBasis.ok ? 0xffffff : 0xffa040);
+      if(ghost){ ghost.matrix.copy(lastBasis.mat); ghost.visible = lastBasis.ok; }
+    } else { reticle.visible = false; if(ghost) ghost.visible = false; }
     for(const o of placed){
       const a = o.userData.anchor; if(!a) continue;
       const ap = frame.getPose(a.anchorSpace, ref);
-      if(ap) o.matrix.copy(wallBasis(ap.transform.matrix, o.userData.flip).mat);
+      if(ap) o.matrix.fromArray(ap.transform.matrix).multiply(o.userData.rel);
     }
   }
   renderer.render(scene, camera);
